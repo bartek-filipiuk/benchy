@@ -1,0 +1,19 @@
+[project]
+name = "benchy"
+version = "0.1.0"
+description = "Webhook bins: get a URL, send anything to it, read back what arrived"
+requires-python = ">=3.13"
+dependencies = ["fastapi>=0.115", "uvicorn>=0.32"]
+
+[dependency-groups]
+dev = ["httpx2>=2", "pytest>=8", "ruff>=0.8"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
