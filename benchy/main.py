@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from benchy import db
 
 MAX_BODY_BYTES = 256 * 1024
+MAX_REQUESTS = 200
 METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
 
@@ -128,6 +129,12 @@ def list_requests(bin: OwnedBin, conn: Db) -> dict:
     return {"items": [request_out(row) for row in rows]}
 
 
+@app.delete("/v1/bins/{bin_id}/requests", status_code=204)
+def empty_bin(bin: OwnedBin, conn: Db) -> None:
+    with conn:
+        conn.execute("DELETE FROM requests WHERE bin_id = ?", (bin["id"],))
+
+
 @app.get("/v1/bins/{bin_id}/requests/{request_id}")
 def get_request(request_id: str, bin: OwnedBin, conn: Db) -> dict:
     row = conn.execute(
@@ -151,10 +158,13 @@ def capture(
         raise HTTPException(404, "Bin not found")
     request_id = secrets.token_urlsafe(9)
     body = raw_body.decode("utf-8", errors="replace")
+    # One statement, because 4 worker processes capture at once: a separate check would let
+    # several of them see the last free place and all take it.
     with conn:
-        conn.execute(
+        inserted = conn.execute(
             "INSERT INTO requests (id, bin_id, received_at, method, path, query, headers, body, size)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?"
+            " WHERE NOT EXISTS (SELECT 1 FROM requests WHERE bin_id = ? LIMIT 1 OFFSET ?)",
             (
                 request_id,
                 bin_id,
@@ -165,6 +175,12 @@ def capture(
                 json.dumps(request.headers.items()),
                 body,
                 len(body),
+                bin_id,
+                MAX_REQUESTS - 1,
             ),
+        )
+    if inserted.rowcount == 0:
+        raise HTTPException(
+            429, f"The bin is full ({MAX_REQUESTS} requests), empty it to capture again"
         )
     return {"id": request_id}

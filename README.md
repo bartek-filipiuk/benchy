@@ -24,11 +24,16 @@ curl localhost:8000/v1/bins/<id>/requests -H 'authorization: Bearer <token>'
 | `GET /v1/bins/{id}` | bin token | The bin and its `request_count` |
 | `DELETE /v1/bins/{id}` | bin token | Delete the bin and everything it captured |
 | `GET /v1/bins/{id}/requests` | bin token | Captured requests, newest first |
+| `DELETE /v1/bins/{id}/requests` | bin token | Delete everything the bin captured, keep the bin |
 | `GET /v1/bins/{id}/requests/{request_id}` | bin token | One captured request |
-| any method, `/in/{id}` and `/in/{id}/…` | none | Capture a request (body up to 256 KB) |
+| any method, `/in/{id}` and `/in/{id}/…` | none | Capture a request (body up to 256 KB, 200 requests per bin) |
 
 A captured request has `id`, `received_at`, `method`, `path` (after the bin id), `query`, `headers` (a list of
 name / value pairs, in order), `body` and `size` (of the body, in bytes).
+
+A full bin answers 429 and does not store the request. Make room by emptying it with
+`DELETE /v1/bins/{id}/requests`. A bin that already held more than 200 requests keeps them all, but takes
+nothing new until it is emptied.
 
 Errors are `{"detail": …}`. An unknown bin and a wrong token both answer 404.
 
