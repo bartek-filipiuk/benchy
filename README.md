@@ -2,6 +2,8 @@
 
 Webhook bins for testing. Create a bin, point any webhook at its URL, read back exactly what arrived.
 
+Three coding agents got the same task on this code: see [COMPARISON.md](COMPARISON.md) for the results and the branches.
+
 ```bash
 uv sync
 uv run uvicorn benchy.main:app --reload     # http://127.0.0.1:8000/docs
