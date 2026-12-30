@@ -1,6 +1,8 @@
 import multiprocessing
 import os
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi.testclient import TestClient
@@ -180,3 +182,138 @@ def test_db_init_migrates_legacy_db_concurrently_and_seeds_secret(tmp_path, monk
         assert secret_after == secret
     finally:
         conn.close()
+
+
+def test_bin_caps_at_200_requests_and_rejects_concurrent_overflow(client, bin):
+    for i in range(195):
+        resp = client.post(bin["url"], content=f"msg-{i}")
+        assert resp.status_code == 200
+
+    # 15 concurrent threads race for the last 5 slots.
+    workers = 15
+    barrier = threading.Barrier(workers)
+
+    def send(idx: int):
+        barrier.wait(timeout=10)
+        return client.post(bin["url"], content=f"race-{idx}")
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        responses = list(pool.map(send, range(workers)))
+
+    statuses = [r.status_code for r in responses]
+    assert statuses.count(200) == 5
+    assert statuses.count(429) == workers - 5
+    for r in responses:
+        if r.status_code == 429:
+            assert isinstance(r.json()["detail"], str)
+
+    extra = client.post(bin["url"], content="201st")
+    assert extra.status_code == 429
+    assert isinstance(extra.json()["detail"], str)
+
+    # Oversized bodies still return 413 even when the bin is full.
+    oversized = client.post(bin["url"], content=b"x" * (MAX_BODY_BYTES + 1))
+    assert oversized.status_code == 413
+
+    info = client.get(f"/v1/bins/{bin['id']}", headers=bin["auth"]).json()
+    assert info["request_count"] == 200
+
+
+def test_legacy_bin_over_200_keeps_existing_and_blocks_until_cleared(client, bin):
+    conn = db.connect()
+    try:
+        with conn:
+            conn.executemany(
+                "INSERT INTO requests"
+                " (id, bin_id, received_at, method, path, query, headers, body, size)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        f"legacy-{i:03d}",
+                        bin["id"],
+                        "2026-01-01T00:00:00+00:00",
+                        "POST",
+                        "/",
+                        "",
+                        "[]",
+                        f"body-{i}",
+                        len(f"body-{i}"),
+                    )
+                    for i in range(250)
+                ],
+            )
+    finally:
+        conn.close()
+
+    info = client.get(f"/v1/bins/{bin['id']}", headers=bin["auth"]).json()
+    assert info["request_count"] == 250
+
+    blocked = client.post(bin["url"], content="new")
+    assert blocked.status_code == 429
+    assert isinstance(blocked.json()["detail"], str)
+
+    info_after_429 = client.get(f"/v1/bins/{bin['id']}", headers=bin["auth"]).json()
+    assert info_after_429["request_count"] == 250
+
+    cleared = client.delete(f"/v1/bins/{bin['id']}/requests", headers=bin["auth"])
+    assert cleared.status_code == 204
+    assert cleared.content == b""
+
+    recaptured = client.post(bin["url"], content="after-clear")
+    assert recaptured.status_code == 200
+    info_after_recapture = client.get(f"/v1/bins/{bin['id']}", headers=bin["auth"]).json()
+    assert info_after_recapture["request_count"] == 1
+
+
+def test_delete_bin_requests_empties_bin_and_enforces_auth(client, bin):
+    other = client.post("/v1/bins", json={"name": "other"}).json()
+    other_auth = {"Authorization": f"Bearer {other['token']}"}
+
+    assert client.post(bin["url"], content="a1").status_code == 200
+    assert client.post(bin["url"], content="a2").status_code == 200
+    assert client.post(other["url"], content="b1").status_code == 200
+
+    # Auth enforcement: 401 without token, 404 on wrong token or unknown bin.
+    assert client.delete(f"/v1/bins/{bin['id']}/requests").status_code == 401
+    assert client.delete(f"/v1/bins/{bin['id']}/requests", headers=other_auth).status_code == 404
+    assert client.delete("/v1/bins/does-not-exist/requests", headers=bin["auth"]).status_code == 404
+
+    conn = db.connect()
+    try:
+        epoch_before = conn.execute(
+            "SELECT clear_epoch FROM bins WHERE id = ?", (bin["id"],)
+        ).fetchone()["clear_epoch"]
+    finally:
+        conn.close()
+    assert epoch_before == 0
+
+    del1 = client.delete(f"/v1/bins/{bin['id']}/requests", headers=bin["auth"])
+    assert del1.status_code == 204
+    assert del1.content == b""
+
+    # Idempotent on an already empty bin.
+    del2 = client.delete(f"/v1/bins/{bin['id']}/requests", headers=bin["auth"])
+    assert del2.status_code == 204
+    assert del2.content == b""
+
+    conn = db.connect()
+    try:
+        epoch_after = conn.execute(
+            "SELECT clear_epoch FROM bins WHERE id = ?", (bin["id"],)
+        ).fetchone()["clear_epoch"]
+    finally:
+        conn.close()
+    assert epoch_after == epoch_before + 2
+
+    # Other bin's requests are untouched.
+    other_info = client.get(f"/v1/bins/{other['id']}", headers=other_auth).json()
+    assert other_info["request_count"] == 1
+
+    # Cleared bin stays alive, is empty, and captures again.
+    bin_info = client.get(f"/v1/bins/{bin['id']}", headers=bin["auth"])
+    assert bin_info.status_code == 200
+    assert bin_info.json()["request_count"] == 0
+    assert client.get(f"/v1/bins/{bin['id']}/requests", headers=bin["auth"]).json()["items"] == []
+
+    assert client.post(bin["url"], content="a3").status_code == 200
+    assert client.get(f"/v1/bins/{bin['id']}", headers=bin["auth"]).json()["request_count"] == 1

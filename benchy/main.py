@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from benchy import db
 
 MAX_BODY_BYTES = 256 * 1024
+MAX_REQUESTS_PER_BIN = 200
 METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
 
@@ -113,10 +114,36 @@ def get_bin(bin: OwnedBin, conn: Db) -> dict:
     }
 
 
+def _ensure_bin_accepts_capture(conn: sqlite3.Connection, bin_id: str) -> None:
+    if conn.execute("SELECT 1 FROM bins WHERE id = ?", (bin_id,)).fetchone() is None:
+        raise HTTPException(404, "Bin not found")
+    if (
+        conn.execute(
+            "SELECT 1 FROM requests WHERE bin_id = ? LIMIT 1 OFFSET ?",
+            (bin_id, MAX_REQUESTS_PER_BIN - 1),
+        ).fetchone()
+        is not None
+    ):
+        raise HTTPException(429, f"Bin is full (maximum {MAX_REQUESTS_PER_BIN} requests)")
+
+
 @app.delete("/v1/bins/{bin_id}", status_code=204)
 def delete_bin(bin: OwnedBin, conn: Db) -> None:
     with conn:
         conn.execute("DELETE FROM bins WHERE id = ?", (bin["id"],))
+
+
+@app.delete("/v1/bins/{bin_id}/requests", status_code=204)
+def delete_bin_requests(bin: OwnedBin, conn: Db) -> None:
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM requests WHERE bin_id = ?", (bin["id"],))
+        cur = conn.execute(
+            "UPDATE bins SET clear_epoch = clear_epoch + 1 WHERE id = ?",
+            (bin["id"],),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Bin not found")
 
 
 @app.get("/v1/bins/{bin_id}/requests")
@@ -147,11 +174,14 @@ def capture(
     raw_body: Annotated[bytes, Depends(read_body)],
     path: str = "",
 ) -> dict:
-    if conn.execute("SELECT 1 FROM bins WHERE id = ?", (bin_id,)).fetchone() is None:
-        raise HTTPException(404, "Bin not found")
+    # Lock-free WAL pre-check avoids write-lock contention on 404/429 floods.
+    _ensure_bin_accepts_capture(conn, bin_id)
     request_id = secrets.token_urlsafe(9)
     body = raw_body.decode("utf-8", errors="replace")
+    headers = json.dumps(request.headers.items())
     with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _ensure_bin_accepts_capture(conn, bin_id)
         conn.execute(
             "INSERT INTO requests (id, bin_id, received_at, method, path, query, headers, body, size)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -162,7 +192,7 @@ def capture(
                 request.method,
                 "/" + path,
                 request.url.query,
-                json.dumps(request.headers.items()),
+                headers,
                 body,
                 len(body),
             ),
