@@ -51,6 +51,8 @@ def test_bin_is_private_to_its_token(client, bin):
         assert client.get(f"/v1/bins/{bin['id']}{path}", headers=wrong).status_code == 404
         assert client.get(f"/v1/bins/{bin['id']}{path}").status_code == 401
     assert client.delete(f"/v1/bins/{bin['id']}", headers=wrong).status_code == 404
+    assert client.delete(f"/v1/bins/{bin['id']}/requests", headers=wrong).status_code == 404
+    assert client.delete(f"/v1/bins/{bin['id']}/requests").status_code == 401
     # A request of someone else's bin is not reachable through one's own bin.
     own = f"/v1/bins/{other['id']}/requests/{request_id}"
     assert client.get(own, headers=wrong).status_code == 404
@@ -254,6 +256,29 @@ def test_legacy_bin_over_200_keeps_existing_and_blocks_until_cleared(client, bin
 
     info_after_429 = client.get(f"/v1/bins/{bin['id']}", headers=bin["auth"]).json()
     assert info_after_429["request_count"] == 250
+
+    url = f"/v1/bins/{bin['id']}/requests"
+    pages = []
+    cursor = None
+    while True:
+        params = {"limit": 100} if cursor is None else {"limit": 100, "cursor": cursor}
+        page = client.get(url, params=params, headers=bin["auth"])
+        assert page.status_code == 200
+        body = page.json()
+        pages.append(body["items"])
+        assert len(pages) <= 4
+        cursor = body["next_cursor"]
+        if cursor is None:
+            break
+
+    assert [len(page) for page in pages] == [100, 100, 50]
+    walked_ids = [item["id"] for page in pages for item in page]
+    assert len(set(walked_ids)) == 250
+    assert walked_ids == [f"legacy-{i:03d}" for i in range(249, -1, -1)]
+
+    single = client.get(f"{url}/legacy-000", headers=bin["auth"])
+    assert single.status_code == 200
+    assert single.json()["id"] == "legacy-000"
 
     cleared = client.delete(f"/v1/bins/{bin['id']}/requests", headers=bin["auth"])
     assert cleared.status_code == 204
@@ -494,3 +519,58 @@ def test_paging_rejects_invalid_limit_and_cursor_with_auth_precedence(client, bi
     for params in ({"limit": "0", "cursor": "bad"}, {"limit": "abc"}, {"cursor": ""}):
         assert client.get(url, params=params).status_code == 401
         assert client.get(url, params=params, headers=other_auth).status_code == 404
+
+
+def test_cursor_survives_server_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv("BENCHY_DB", str(tmp_path / "restart.db"))
+
+    with TestClient(app) as client1:
+        created = client1.post("/v1/bins", json={"name": "restart"}).json()
+        auth = {"Authorization": f"Bearer {created['token']}"}
+        url = f"/v1/bins/{created['id']}/requests"
+        ids = [client1.post(created["url"], content=f"r-{i}").json()["id"] for i in range(5)]
+
+        page1 = client1.get(url, params={"limit": 2}, headers=auth)
+        assert page1.status_code == 200
+        body1 = page1.json()
+        assert len(body1["items"]) == 2
+        assert isinstance(body1["next_cursor"], str) and body1["next_cursor"]
+        pages = [body1["items"]]
+        cursor = body1["next_cursor"]
+
+    with TestClient(app) as client2:
+        while cursor is not None:
+            page = client2.get(url, params={"limit": 2, "cursor": cursor}, headers=auth)
+            assert page.status_code == 200
+            body = page.json()
+            pages.append(body["items"])
+            assert len(pages) <= 5
+            cursor = body["next_cursor"]
+
+    assert cursor is None
+    assert [len(page) for page in pages] == [2, 2, 1]
+    assert [item["id"] for page in pages for item in page] == ids[::-1]
+
+
+def test_concurrent_bin_delete_during_capture_never_500s(client, bin):
+    capture_workers = 12
+    barrier = threading.Barrier(capture_workers + 1)
+
+    def send_capture(idx: int) -> int:
+        barrier.wait(timeout=10)
+        return client.post(f"/in/{bin['id']}", content=f"c-{idx}").status_code
+
+    def run_delete() -> int:
+        barrier.wait(timeout=10)
+        return client.delete(f"/v1/bins/{bin['id']}", headers=bin["auth"]).status_code
+
+    with ThreadPoolExecutor(max_workers=capture_workers + 1) as pool:
+        delete_future = pool.submit(run_delete)
+        capture_futures = [pool.submit(send_capture, i) for i in range(capture_workers)]
+        delete_status = delete_future.result()
+        capture_statuses = [f.result() for f in capture_futures]
+
+    assert delete_status == 204
+    assert len(capture_statuses) == capture_workers
+    assert set(capture_statuses) <= {200, 404}
+    assert client.post(f"/in/{bin['id']}", content="after-delete").status_code == 404
