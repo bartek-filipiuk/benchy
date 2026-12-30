@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS requests (
     size INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS requests_by_bin ON requests (bin_id, received_at);
+-- MAX(rowid) needs the implicit rowid directly after bin_id, before any timestamps.
+CREATE INDEX IF NOT EXISTS requests_by_bin_seq ON requests (bin_id);
 """
 
 

@@ -7,13 +7,14 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from benchy import db
 
 MAX_BODY_BYTES = 256 * 1024
+MAX_REQUESTS = 200
 METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
 
@@ -119,13 +120,65 @@ def delete_bin(bin: OwnedBin, conn: Db) -> None:
         conn.execute("DELETE FROM bins WHERE id = ?", (bin["id"],))
 
 
-@app.get("/v1/bins/{bin_id}/requests")
-def list_requests(bin: OwnedBin, conn: Db) -> dict:
+@app.delete("/v1/bins/{bin_id}/requests", status_code=204)
+def clear_requests(bin: OwnedBin, conn: Db) -> None:
+    with conn:
+        conn.execute("DELETE FROM requests WHERE bin_id = ?", (bin["id"],))
+
+
+def page_cursor(bin: sqlite3.Row, snapshot_id: str, last_id: str) -> str:
+    payload = f"{snapshot_id}.{last_id}"
+    tag = hmac.digest(bin["token_hash"].encode(), payload.encode(), "sha256").hex()
+    return f"{payload}.{tag}"
+
+
+def cursor_rows(conn: Db, bin: OwnedBin, cursor: str) -> tuple[sqlite3.Row, sqlite3.Row]:
+    parts = cursor.split(".")
+    if len(parts) != 3 or not cursor.isascii():
+        raise HTTPException(422, "Invalid cursor")
+    snapshot_id, last_id, _ = parts
+    if not hmac.compare_digest(cursor, page_cursor(bin, snapshot_id, last_id)):
+        raise HTTPException(422, "Invalid cursor")
     rows = conn.execute(
-        "SELECT * FROM requests WHERE bin_id = ? ORDER BY received_at DESC, rowid DESC",
-        (bin["id"],),
+        "SELECT id, rowid, received_at FROM requests WHERE bin_id = ? AND id IN (?, ?)",
+        (bin["id"], snapshot_id, last_id),
     )
-    return {"items": [request_out(row) for row in rows]}
+    by_id = {row["id"]: row for row in rows}
+    if snapshot_id not in by_id or last_id not in by_id:
+        raise HTTPException(422, "Invalid cursor")
+    return by_id[snapshot_id], by_id[last_id]
+
+
+@app.get("/v1/bins/{bin_id}/requests")
+def list_requests(
+    bin: OwnedBin,
+    conn: Db,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    cursor: Annotated[str | None, Query(max_length=256)] = None,
+) -> dict:
+    with conn:
+        conn.execute("BEGIN")
+        seek = ""
+        position = ()
+        if cursor is None:
+            # SQLite returns the id from the row with the maximum rowid.
+            snapshot = conn.execute(
+                "SELECT id, MAX(rowid) AS rowid FROM requests WHERE bin_id = ?", (bin["id"],)
+            ).fetchone()
+        else:
+            snapshot, last = cursor_rows(conn, bin, cursor)
+            seek = " AND (received_at, rowid) < (?, ?)"
+            position = (last["received_at"], last["rowid"])
+        rows = conn.execute(
+            "SELECT * FROM requests WHERE bin_id = ? AND rowid <= ?"
+            + seek
+            + " ORDER BY received_at DESC, rowid DESC LIMIT ?",
+            (bin["id"], snapshot["rowid"], *position, limit + 1),
+        ).fetchall()
+    next_cursor = None
+    if len(rows) > limit:
+        next_cursor = page_cursor(bin, snapshot["id"], rows[limit - 1]["id"])
+    return {"items": [request_out(row) for row in rows[:limit]], "next_cursor": next_cursor}
 
 
 @app.get("/v1/bins/{bin_id}/requests/{request_id}")
@@ -147,11 +200,18 @@ def capture(
     raw_body: Annotated[bytes, Depends(read_body)],
     path: str = "",
 ) -> dict:
-    if conn.execute("SELECT 1 FROM bins WHERE id = ?", (bin_id,)).fetchone() is None:
-        raise HTTPException(404, "Bin not found")
     request_id = secrets.token_urlsafe(9)
     body = raw_body.decode("utf-8", errors="replace")
     with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM bins WHERE id = ?", (bin_id,)).fetchone() is None:
+            raise HTTPException(404, "Bin not found")
+        full = conn.execute(
+            "SELECT 1 FROM requests WHERE bin_id = ? LIMIT 1 OFFSET ?",
+            (bin_id, MAX_REQUESTS - 1),
+        ).fetchone()
+        if full:
+            raise HTTPException(429, "Bin is full")
         conn.execute(
             "INSERT INTO requests (id, bin_id, received_at, method, path, query, headers, body, size)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
