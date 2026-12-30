@@ -34,7 +34,7 @@ def test_captures_a_request(client, bin):
     assert (got["method"], got["path"], got["query"]) == ("POST", "/stripe", "live=1")
     assert (got["body"], got["size"]) == ('{"a": 1}', 8)
     assert ["x-sig", "s"] in got["headers"]
-    assert client.get(url, headers=bin["auth"]).json() == {"items": [got]}
+    assert client.get(url, headers=bin["auth"]).json() == {"items": [got], "next_cursor": None}
 
 
 def test_lists_newest_first(client, bin):
@@ -317,3 +317,180 @@ def test_delete_bin_requests_empties_bin_and_enforces_auth(client, bin):
 
     assert client.post(bin["url"], content="a3").status_code == 200
     assert client.get(f"/v1/bins/{bin['id']}", headers=bin["auth"]).json()["request_count"] == 1
+
+
+def test_paging_defaults_limits_and_exact_multiple_boundary(client, bin):
+    url = f"/v1/bins/{bin['id']}/requests"
+
+    # Empty bin returns empty list and null next_cursor.
+    assert client.get(url, headers=bin["auth"]).json() == {"items": [], "next_cursor": None}
+
+    # Exact 50 items with default limit 50 -> next_cursor must be None (no empty trailing page).
+    ids_50 = [client.post(bin["url"], content=f"e-{i}").json()["id"] for i in range(50)]
+    exact = client.get(url, headers=bin["auth"]).json()
+    assert len(exact["items"]) == 50
+    assert exact["next_cursor"] is None
+    assert [item["id"] for item in exact["items"]] == ids_50[::-1]
+
+    # Add 5 more -> 55 total; default limit returns 50 + opaque cursor, then 5 + null.
+    extra_5 = [client.post(bin["url"], content=f"x-{i}").json()["id"] for i in range(5)]
+    all_ids = ids_50 + extra_5
+    page1 = client.get(url, headers=bin["auth"]).json()
+    assert len(page1["items"]) == 50
+    assert isinstance(page1["next_cursor"], str) and page1["next_cursor"]
+    page2 = client.get(url, params={"cursor": page1["next_cursor"]}, headers=bin["auth"]).json()
+    assert len(page2["items"]) == 5
+    assert page2["next_cursor"] is None
+    assert [item["id"] for item in page1["items"] + page2["items"]] == all_ids[::-1]
+
+    # limit=100 returns all 55 in a single page with next_cursor None.
+    page_100 = client.get(url, params={"limit": 100}, headers=bin["auth"]).json()
+    assert len(page_100["items"]) == 55
+    assert page_100["next_cursor"] is None
+
+    # limit=1 and changing limit mid-walk (1 -> 20 -> 100) still yields all 55 exactly once.
+    walked = []
+    first = client.get(url, params={"limit": 1}, headers=bin["auth"]).json()
+    assert len(first["items"]) == 1
+    assert isinstance(first["next_cursor"], str)
+    walked.extend(first["items"])
+
+    second = client.get(
+        url, params={"limit": 20, "cursor": first["next_cursor"]}, headers=bin["auth"]
+    ).json()
+    assert len(second["items"]) == 20
+    assert isinstance(second["next_cursor"], str)
+    walked.extend(second["items"])
+
+    third = client.get(
+        url, params={"limit": 100, "cursor": second["next_cursor"]}, headers=bin["auth"]
+    ).json()
+    assert len(third["items"]) == 34
+    assert third["next_cursor"] is None
+    walked.extend(third["items"])
+    assert [item["id"] for item in walked] == all_ids[::-1]
+
+
+def test_paging_stable_under_same_second_arrivals_and_post_clear_rowid_reuse(
+    client, bin, monkeypatch
+):
+    fixed_ts = "2026-06-01T12:00:00+00:00"
+    monkeypatch.setattr("benchy.main.now", lambda: fixed_ts)
+
+    url = f"/v1/bins/{bin['id']}/requests"
+    initial_ids = [client.post(bin["url"], content=f"init-{i}").json()["id"] for i in range(6)]
+
+    # Fetch first page (limit=2), then ingest 3 more captures in the exact same second.
+    p1 = client.get(url, params={"limit": 2}, headers=bin["auth"]).json()
+    assert len(p1["items"]) == 2
+    assert isinstance(p1["next_cursor"], str)
+    stale_cursor = p1["next_cursor"]
+
+    for i in range(3):
+        assert client.post(bin["url"], content=f"mid-{i}").status_code == 200
+
+    walked = list(p1["items"])
+    cursor = p1["next_cursor"]
+    while cursor is not None:
+        page = client.get(url, params={"limit": 2, "cursor": cursor}, headers=bin["auth"]).json()
+        walked.extend(page["items"])
+        cursor = page["next_cursor"]
+
+    assert [item["id"] for item in walked] == initial_ids[::-1]
+
+    # Clear the bin and immediately recapture in the same second (SQLite may reuse rowids).
+    assert client.delete(url, headers=bin["auth"]).status_code == 204
+    for i in range(3):
+        assert client.post(bin["url"], content=f"post-clear-{i}").status_code == 200
+
+    # Stale cursor from pre-clear epoch returns terminal empty page without leaking new rows.
+    after_clear = client.get(
+        url, params={"limit": 2, "cursor": stale_cursor}, headers=bin["auth"]
+    )
+    assert after_clear.status_code == 200
+    assert after_clear.json() == {"items": [], "next_cursor": None}
+
+
+def test_paging_cross_second_seek_merges_same_sec_and_older_rows(client, bin, monkeypatch):
+    current_ts = "2026-06-01T12:00:01+00:00"
+    monkeypatch.setattr("benchy.main.now", lambda: current_ts)
+
+    url = f"/v1/bins/{bin['id']}/requests"
+    initial_ids: list[str] = []
+    for ts, count in (
+        ("2026-06-01T12:00:01+00:00", 3),
+        ("2026-06-01T12:00:02+00:00", 3),
+        ("2026-06-01T12:00:03+00:00", 2),
+    ):
+        current_ts = ts
+        for i in range(count):
+            resp = client.post(bin["url"], content=f"{ts}-{i}")
+            assert resp.status_code == 200
+            initial_ids.append(resp.json()["id"])
+
+    # Page 1 ends mid-second at T2, forcing Page 2 to merge same_sec (T2) + older (T1) rows.
+    p1 = client.get(url, params={"limit": 3}, headers=bin["auth"]).json()
+    assert len(p1["items"]) == 3
+    assert isinstance(p1["next_cursor"], str)
+
+    # New captures arrive at T4 mid-walk and must not appear in the ongoing walk.
+    current_ts = "2026-06-01T12:00:04+00:00"
+    for i in range(2):
+        assert client.post(bin["url"], content=f"t4-{i}").status_code == 200
+
+    pages = [p1["items"]]
+    cursor = p1["next_cursor"]
+    while cursor is not None:
+        page = client.get(url, params={"limit": 3, "cursor": cursor}, headers=bin["auth"]).json()
+        pages.append(page["items"])
+        cursor = page["next_cursor"]
+
+    assert [len(page) for page in pages] == [3, 3, 2]
+    walked_ids = [item["id"] for page in pages for item in page]
+    assert walked_ids == initial_ids[::-1]
+    assert len(set(walked_ids)) == len(initial_ids)
+
+
+def test_paging_rejects_invalid_limit_and_cursor_with_auth_precedence(client, bin):
+    other = client.post("/v1/bins", json={"name": "other"}).json()
+    other_auth = {"Authorization": f"Bearer {other['token']}"}
+
+    for i in range(3):
+        assert client.post(bin["url"], content=f"a-{i}").status_code == 200
+        assert client.post(other["url"], content=f"b-{i}").status_code == 200
+
+    url = f"/v1/bins/{bin['id']}/requests"
+    a_cursor = client.get(url, params={"limit": 1}, headers=bin["auth"]).json()["next_cursor"]
+    other_cursor = client.get(
+        f"/v1/bins/{other['id']}/requests", params={"limit": 1}, headers=other_auth
+    ).json()["next_cursor"]
+    assert isinstance(a_cursor, str) and isinstance(other_cursor, str)
+
+    tampered = f"{a_cursor[:-1]}{'B' if a_cursor[-1] == 'A' else 'A'}"
+    padded = a_cursor + "=" * (-len(a_cursor) % 4 or 4)
+    oversized = "A" * 513
+
+    invalid_params_list = [
+        {"limit": "0"},
+        {"limit": "-1"},
+        {"limit": "101"},
+        {"limit": "abc"},
+        {"limit": "1.5"},
+        {"limit": ""},
+        {"cursor": ""},
+        {"cursor": "not-a-valid-cursor"},
+        {"cursor": padded},
+        {"cursor": f" {a_cursor}"},
+        {"cursor": tampered},
+        {"cursor": oversized},
+        {"cursor": other_cursor},
+    ]
+    for params in invalid_params_list:
+        res = client.get(url, params=params, headers=bin["auth"])
+        assert res.status_code == 422, f"Expected 422 for {params}, got {res.status_code}"
+        assert "detail" in res.json()
+
+    # Auth precedence: unauthenticated -> 401, wrong token -> 404 even when limit/cursor invalid.
+    for params in ({"limit": "0", "cursor": "bad"}, {"limit": "abc"}, {"cursor": ""}):
+        assert client.get(url, params=params).status_code == 401
+        assert client.get(url, params=params, headers=other_auth).status_code == 404
