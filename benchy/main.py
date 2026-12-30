@@ -167,13 +167,13 @@ def list_requests(
             ).fetchone()
         else:
             snapshot, last = cursor_rows(conn, bin, cursor)
-            seek = " AND (received_at, rowid) < (?, ?)"
-            position = (last["received_at"], last["rowid"])
+            seek = " AND rowid <= ? AND (received_at, rowid) < (?, ?)"
+            position = (snapshot["rowid"], last["received_at"], last["rowid"])
         rows = conn.execute(
-            "SELECT * FROM requests WHERE bin_id = ? AND rowid <= ?"
+            "SELECT * FROM requests WHERE bin_id = ?"
             + seek
             + " ORDER BY received_at DESC, rowid DESC LIMIT ?",
-            (bin["id"], snapshot["rowid"], *position, limit + 1),
+            (bin["id"], *position, limit + 1),
         ).fetchall()
     next_cursor = None
     if len(rows) > limit:
