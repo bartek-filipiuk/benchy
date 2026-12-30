@@ -23,13 +23,18 @@ curl localhost:8000/v1/bins/<id>/requests -H 'authorization: Bearer <token>'
 | `POST /v1/bins` | none | Create a bin (`name`, optional) |
 | `GET /v1/bins/{id}` | bin token | The bin and its `request_count` |
 | `DELETE /v1/bins/{id}` | bin token | Delete the bin and everything it captured |
-| `GET /v1/bins/{id}/requests` | bin token | Captured requests, newest first |
+| `GET /v1/bins/{id}/requests` | bin token | Captured requests, newest first, in pages (`limit`, `cursor`) |
 | `DELETE /v1/bins/{id}/requests` | bin token | Delete everything the bin captured, keep the bin |
 | `GET /v1/bins/{id}/requests/{request_id}` | bin token | One captured request |
 | any method, `/in/{id}` and `/in/{id}/…` | none | Capture a request (body up to 256 KB, 200 requests per bin) |
 
 A captured request has `id`, `received_at`, `method`, `path` (after the bin id), `query`, `headers` (a list of
 name / value pairs, in order), `body` and `size` (of the body, in bytes).
+
+The list answers `{"items": […], "next_cursor": …}`. `limit` is 1 to 100 (default 50). For the next page send
+`next_cursor` back unchanged as `cursor`, until it is `null`; it is an opaque string. Following the cursors shows
+every request that was there at the start exactly once, also when new ones arrive in the meantime. A bad `limit`
+or `cursor` answers 422.
 
 A full bin answers 429 and does not store the request. Make room by emptying it with
 `DELETE /v1/bins/{id}/requests`. A bin that already held more than 200 requests keeps them all, but takes
