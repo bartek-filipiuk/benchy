@@ -25,14 +25,20 @@ curl localhost:8000/v1/bins/<id>/requests -H 'authorization: Bearer <token>'
 | `POST /v1/bins` | none | Create a bin (`name`, optional) |
 | `GET /v1/bins/{id}` | bin token | The bin and its `request_count` |
 | `DELETE /v1/bins/{id}` | bin token | Delete the bin and everything it captured |
-| `GET /v1/bins/{id}/requests` | bin token | Captured requests, newest first |
+| `DELETE /v1/bins/{id}/requests` | bin token | Empty the bin (delete all captured requests, 204); the bin stays |
+| `GET /v1/bins/{id}/requests` | bin token | Captured requests, newest first (`limit` 1–100, default 50; opaque `cursor`); returns `{"items": […], "next_cursor": …}` (`null` on the last page) |
 | `GET /v1/bins/{id}/requests/{request_id}` | bin token | One captured request |
-| any method, `/in/{id}` and `/in/{id}/…` | none | Capture a request (body up to 256 KB) |
+| any method, `/in/{id}` and `/in/{id}/…` | none | Capture a request (body up to 256 KB; max 200 requests per bin, 429 when full — existing bins with more keep their requests until room opens) |
 
 A captured request has `id`, `received_at`, `method`, `path` (after the bin id), `query`, `headers` (a list of
 name / value pairs, in order), `body` and `size` (of the body, in bytes).
 
-Errors are `{"detail": …}`. An unknown bin and a wrong token both answer 404.
+Following `next_cursor` sees every request present when paging started exactly once, even while new requests
+arrive.
+
+Errors are `{"detail": …}`. An unknown bin and a wrong token both answer 404; an out-of-range `limit` or
+invalid `cursor` answers 422; capturing into a bin with 200 or more requests answers 429 without storing the
+request.
 
 ## Production
 
