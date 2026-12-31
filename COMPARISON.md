@@ -1,6 +1,7 @@
 # One task, three coding agents
 
 The same task, given to three agents on the same day. Each started from the tag `base` and worked without help.
+The next, larger round, a module for Drupal: [drupal-bench](https://github.com/bartek-filipiuk/drupal-bench/blob/main/COMPARISON.md).
 
 | Branch | Agent | Session model |
 |---|---|---|
