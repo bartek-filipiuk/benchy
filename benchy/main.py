@@ -7,13 +7,14 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from benchy import db
 
 MAX_BODY_BYTES = 256 * 1024
+MAX_REQUESTS = 200
 METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
 
@@ -78,6 +79,29 @@ def request_out(row: sqlite3.Row) -> dict:
     }
 
 
+def write_cursor(received_at: str, rowid: int) -> str:
+    # Hex, because a plain "+" (in the UTC offset) becomes a space in a query string.
+    return f"{rowid}:{received_at}".encode().hex()
+
+
+def read_cursor(cursor: str) -> tuple[str, int]:
+    try:
+        number, _, received_at = bytes.fromhex(cursor).decode().partition(":")
+        rowid = int(number)
+        # SQLite cannot bind a larger integer. The comparison refuses what int() and fromhex()
+        # tolerate: spaces, signs, leading zeros, upper case.
+        if not 0 < rowid < 2**63 or write_cursor(received_at, rowid) != cursor:
+            raise ValueError
+        # A cut timestamp would still compare as text and silently give the wrong page.
+        # replace(), not astimezone(): that one can overflow.
+        timestamp = datetime.fromisoformat(received_at).replace(tzinfo=UTC)
+        if timestamp.isoformat(timespec="seconds") != received_at:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(422, "Invalid cursor") from None
+    return received_at, rowid
+
+
 @app.get("/health")
 def health() -> dict:
     return {"status": "ok"}
@@ -120,12 +144,34 @@ def delete_bin(bin: OwnedBin, conn: Db) -> None:
 
 
 @app.get("/v1/bins/{bin_id}/requests")
-def list_requests(bin: OwnedBin, conn: Db) -> dict:
+def list_requests(
+    bin: OwnedBin,
+    conn: Db,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    cursor: str | None = None,
+) -> dict:
+    where, params = "bin_id = ?", [bin["id"]]
+    if cursor is not None:
+        where += " AND (received_at, rowid) < (?, ?)"
+        params += read_cursor(cursor)
+    # One row more than asked for tells whether there is a next page.
     rows = conn.execute(
-        "SELECT * FROM requests WHERE bin_id = ? ORDER BY received_at DESC, rowid DESC",
-        (bin["id"],),
-    )
-    return {"items": [request_out(row) for row in rows]}
+        f"SELECT rowid, * FROM requests WHERE {where}"
+        " ORDER BY received_at DESC, rowid DESC LIMIT ?",
+        (*params, limit + 1),
+    ).fetchall()
+    items = rows[:limit]
+    more = len(rows) > limit
+    return {
+        "items": [request_out(row) for row in items],
+        "next_cursor": write_cursor(items[-1]["received_at"], items[-1]["rowid"]) if more else None,
+    }
+
+
+@app.delete("/v1/bins/{bin_id}/requests", status_code=204)
+def empty_bin(bin: OwnedBin, conn: Db) -> None:
+    with conn:
+        conn.execute("DELETE FROM requests WHERE bin_id = ?", (bin["id"],))
 
 
 @app.get("/v1/bins/{bin_id}/requests/{request_id}")
@@ -151,10 +197,13 @@ def capture(
         raise HTTPException(404, "Bin not found")
     request_id = secrets.token_urlsafe(9)
     body = raw_body.decode("utf-8", errors="replace")
+    # One statement, because 4 worker processes capture at once: a separate check would let
+    # several of them see the last free place and all take it.
     with conn:
-        conn.execute(
+        inserted = conn.execute(
             "INSERT INTO requests (id, bin_id, received_at, method, path, query, headers, body, size)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?"
+            " WHERE NOT EXISTS (SELECT 1 FROM requests WHERE bin_id = ? LIMIT 1 OFFSET ?)",
             (
                 request_id,
                 bin_id,
@@ -165,6 +214,12 @@ def capture(
                 json.dumps(request.headers.items()),
                 body,
                 len(body),
+                bin_id,
+                MAX_REQUESTS - 1,
             ),
+        )
+    if inserted.rowcount == 0:
+        raise HTTPException(
+            429, f"The bin is full ({MAX_REQUESTS} requests), empty it to capture again"
         )
     return {"id": request_id}
